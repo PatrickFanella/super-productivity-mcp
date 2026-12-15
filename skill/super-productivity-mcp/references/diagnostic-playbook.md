@@ -72,11 +72,13 @@ confirmation dialogs.
 - Require `set_task_recurrence`, `update_task_recurrence`,
   `delete_task_recurrence`, `get_task_recurrences` and `get_task_recurrence`
   in `tools/list`.
-- On stock v20, recurrence writes need Local REST (`SP_LOCAL_REST_URL` and
-  `SP_LOCAL_REST_TOKEN`). `UNSUPPORTED_ACTION` means it is not configured.
-- `UNSUPPORTED_FIELD` means the request used a field v20 cannot write; nothing
+- Recurrence writes use Local REST (`SP_LOCAL_REST_URL` and
+  `SP_LOCAL_REST_TOKEN`) when it is configured. Without it, setting and updating
+  use the plugin, which needs v20.1 or newer; deleting always needs Local REST.
+  `UNSUPPORTED_ACTION` means neither is available.
+- `UNSUPPORTED_FIELD` means the request used a field the app cannot write; nothing
   changed. `get_task_recurrence` lists the writable fields per adapter.
-- `SP_MCP_RECURRENCE_ROUTE=plugin` selects the old plugin path, for a patched
+- `SP_MCP_RECURRENCE_ROUTE=plugin` selects the old dispatch path, for a patched
   build only. There, omit `isAskToUpdateAllTaskInstances` or pass `false` for
   noninteractive updates; `true` opens a confirmation dialog.
 - Verify the result with `get_task_recurrence` and a fresh task read.

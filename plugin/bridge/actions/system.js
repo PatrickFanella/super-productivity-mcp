@@ -8,6 +8,9 @@ function requirePluginFunction(name) {
   return PluginAPI[name].bind(PluginAPI);
 }
 
+const SYNC_WAIT_MS = 20000;
+const SYNC_NOTE = "The app does not report whether the sync succeeded; check its sync icon. Nothing happens when no sync provider is set up.";
+
 // Habit history: full simple-counter models with per-day values. Stopwatch
 // values are milliseconds; click counters and countdown reminders are counts.
 // Mirrors habitHistory in internal/bridge/habits.go.
@@ -128,6 +131,19 @@ const exported = {
     pluginVersion: "0.2.0",
     protocolVersion: catalog.protocolVersion,
   }),
+  // The app resolves this for skipped and failed syncs too, so it only confirms
+  // the request. Waiting is capped below the MCP server's default timeout.
+  "bridge.triggerSync": async () => {
+    const sync = requirePluginFunction("triggerSync")();
+    let timer;
+    const waited = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(false), SYNC_WAIT_MS);
+    });
+    const finished = await Promise.race([sync.then(() => true), waited]);
+    clearTimeout(timer);
+    sync.catch(() => {});
+    return { requested: true, finished, note: SYNC_NOTE };
+  },
   // Focus state is read by the MCP server from Local REST GET /focus; the
   // plugin API has no focus read.
   "focus.state": async () => {

@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"time"
@@ -11,7 +12,7 @@ import (
 	"github.com/PatrickFanella/super-productivity-mcp/internal/localrest"
 )
 
-// update_task with a deadline field goes, as a whole, to Local REST
+// update_task with a deadline field or isBacklog goes, as a whole, to Local REST
 // PATCH /tasks/:id: the app's deadline-aware path, which also re-applies the
 // deadline dialog's Today planning. The whole update is validated first and
 // sent as one request, never split across adapters.
@@ -19,10 +20,11 @@ import (
 var deadlineFields = []string{"deadlineDay", "deadlineWithTime", "deadlineRemindAt"}
 
 // patchFields are the update_task fields PATCH /tasks/:id accepts.
-var patchFields = []string{"title", "notes", "projectId", "tagIds", "dueDay", "dueWithTime", "deadlineDay", "deadlineWithTime", "deadlineRemindAt"}
+var patchFields = []string{"title", "notes", "projectId", "tagIds", "dueDay", "dueWithTime", "deadlineDay", "deadlineWithTime", "deadlineRemindAt", "isBacklog"}
 
-func hasDeadline(payload map[string]any) bool {
-	for _, f := range deadlineFields {
+// needsRESTUpdate reports whether an update has a field only REST can write.
+func needsRESTUpdate(payload map[string]any) bool {
+	for _, f := range append([]string{"isBacklog"}, deadlineFields...) {
 		if _, ok := payload[f]; ok {
 			return true
 		}
@@ -39,11 +41,31 @@ func timestampOrNull(v any) bool {
 	return ok && n > 0 && n == math.Trunc(n)
 }
 
-func deadlinePatch(payload map[string]any) (map[string]any, error) {
+// priorityNumbers are the values the app's own priority menu stores.
+var priorityNumbers = map[string]float64{"low": 1, "medium": 2, "high": 3}
+
+func restPatch(payload map[string]any) (map[string]any, error) {
 	body := map[string]any{}
 	for _, f := range patchFields {
 		if v, ok := payload[f]; ok {
 			body[f] = v
+		}
+	}
+	if v, ok := payload["priority"]; ok {
+		name, isStr := v.(string)
+		n, known := priorityNumbers[name]
+		switch {
+		case v == nil:
+			body["priority"] = nil
+		case isStr && known:
+			body["priority"] = n
+		default:
+			return nil, invalid("priority must be low, medium, high or null")
+		}
+	}
+	if v, ok := body["isBacklog"]; ok {
+		if _, isBool := v.(bool); !isBool {
+			return nil, invalid("isBacklog must be true or false")
 		}
 	}
 	// plannedAt is an alias of dueWithTime; different values are refused.
@@ -93,7 +115,23 @@ func equalJSON(a, b any) bool {
 	return string(x) == string(y)
 }
 
-func (r *Router) updateWithDeadline(ctx context.Context, req domain.Request) (domain.Response, error) {
+// requirePlacementFields fails unless the app can write priority and isBacklog
+// through PATCH (both arrived in v20.3.2). Older versions ignore the fields and
+// still answer 200, so the check sends an isBacklog of the wrong type alone:
+// newer versions refuse it, older ones ignore it, and neither changes the task.
+func requirePlacementFields(ctx context.Context, rest *localrest.Client, path string) error {
+	_, err := rest.Do(ctx, localrest.Request{Method: http.MethodPatch, Path: path, Body: map[string]any{"isBacklog": "probe"}})
+	if err == nil {
+		return domain.TypedError{Code: "UNSUPPORTED_FIELD", Message: "Changing the backlog, or priority together with a deadline, needs Super Productivity v20.3.2 or newer. Nothing was changed."}
+	}
+	var te domain.TypedError
+	if errors.As(err, &te) && te.Code == "INVALID_REQUEST" {
+		return nil
+	}
+	return err
+}
+
+func (r *Router) updateThroughREST(ctx context.Context, req domain.Request) (domain.Response, error) {
 	if r.restErr != nil {
 		return domain.Response{}, r.restErr
 	}
@@ -101,14 +139,14 @@ func (r *Router) updateWithDeadline(ctx context.Context, req domain.Request) (do
 	if taskID == "" {
 		return domain.Response{}, invalid("taskId is required")
 	}
-	body, err := deadlinePatch(req.Payload)
+	body, err := restPatch(req.Payload)
 	if err != nil {
 		return domain.Response{}, err
 	}
 	if r.rest == nil {
 		return domain.Response{}, domain.TypedError{
 			Code:    "UNSUPPORTED_ACTION",
-			Message: "Deadlines need Local REST (SP_LOCAL_REST_URL and SP_LOCAL_REST_TOKEN): the app's deadline path also re-plans Today, which a plain plugin update would skip. Nothing was changed.",
+			Message: "Deadlines and isBacklog need Local REST (SP_LOCAL_REST_URL and SP_LOCAL_REST_TOKEN): the plugin API cannot write them the way the app does. Nothing was changed.",
 		}
 	}
 	path, err := localrest.SegmentPath("tasks", taskID)
@@ -134,6 +172,13 @@ func (r *Router) updateWithDeadline(ctx context.Context, req domain.Request) (do
 			}
 		}
 	}
+	_, setsPriority := body["priority"]
+	_, setsBacklog := body["isBacklog"]
+	if setsPriority || setsBacklog {
+		if err := requirePlacementFields(ctx, r.rest, path); err != nil {
+			return domain.Response{}, err
+		}
+	}
 	data, err := r.rest.Do(ctx, localrest.Request{Method: http.MethodPatch, Path: path, Body: body, Mutation: true})
 	if err != nil {
 		return domain.Response{}, err
@@ -147,6 +192,9 @@ func (r *Router) updateWithDeadline(ctx context.Context, req domain.Request) (do
 	// deadline today can move dueDay and clear dueWithTime.
 	for _, f := range []string{"dueDay", "dueWithTime", "remindAt", "deadlineDay", "deadlineWithTime", "deadlineRemindAt"} {
 		result[f] = task[f]
+	}
+	if setsBacklog {
+		result["isBacklog"] = body["isBacklog"]
 	}
 	return domain.Response{Result: result}, nil
 }

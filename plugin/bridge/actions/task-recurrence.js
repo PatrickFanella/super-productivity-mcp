@@ -1,5 +1,5 @@
 const { typedError } = require("../errors");
-const { findTask, localDateStr, valueOf } = require("./task-common");
+const { findTask, getDayContext, localDateStr, valueOf } = require("./task-common");
 
 const ADD_REPEAT_CFG_TO_TASK = "[TaskRepeatCfg][Task] Add TaskRepeatCfg to Task";
 const UPDATE_REPEAT_CFG = "[TaskRepeatCfg] Update TaskRepeatCfg";
@@ -155,7 +155,58 @@ function normalizeRepeatCfgChanges(input) {
   return changes;
 }
 
+// Repeat writes through the plugin API (v20.1). The MCP server validates and
+// builds `schedule`; it uses this path only without Local REST.
+function requireRepeatMethod(name) {
+  if (typeof PluginAPI[name] !== "function") {
+    throw typedError("UNSUPPORTED_ACTION", "Writing recurrences without Local REST needs Super Productivity v20.1 or newer. Update the app, or set SP_LOCAL_REST_URL and SP_LOCAL_REST_TOKEN. Nothing was changed.", false);
+  }
+}
+
+// The app rejects with "CODE: message" for a refused write. Anything else may
+// have been applied.
+function repeatWriteError(error) {
+  const message = (error && error.message) || String(error);
+  const match = /^([A-Z][A-Z_]+): ([\s\S]*)$/.exec(message);
+  if (!match) return typedError("OUTCOME_UNKNOWN", "The app did not confirm the repeat config (" + message + "). Check it with get_task_recurrence before retrying.", false);
+  return typedError(match[1] === "INVALID_INPUT" ? "INVALID_REQUEST" : match[1], match[2], false);
+}
+
+async function addRepeatSchedule(taskId, schedule) {
+  requireRepeatMethod("addTaskRepeatCfg");
+  try {
+    return await PluginAPI.addTaskRepeatCfg(taskId, schedule);
+  } catch (error) {
+    throw repeatWriteError(error);
+  }
+}
+
+async function updateRepeatSchedule(taskId, schedule) {
+  requireRepeatMethod("updateTaskRepeatCfg");
+  const task = await findTask(taskId);
+  if (!task) throw typedError("TASK_NOT_FOUND", "Task " + taskId + " not found", false);
+  if (!task.repeatCfgId) throw typedError("TASK_NOT_RECURRING", "Task " + taskId + " has no repeatCfgId", false);
+  try {
+    await PluginAPI.updateTaskRepeatCfg(task.repeatCfgId, schedule);
+  } catch (error) {
+    throw repeatWriteError(error);
+  }
+  return task.repeatCfgId;
+}
+
+// A weekly repeat every N weeks needs a weekday. The MCP server leaves it out
+// when only the created task shows the day.
+async function withStartWeekday(schedule, built) {
+  if (schedule.repeatCycle !== "WEEKLY" || WEEKDAYS.some((day) => day in schedule)) return schedule;
+  const day = built.dueWithTime != null ? localDateStr(new Date(built.dueWithTime)) : built.data.dueDay || (await getDayContext()).todayStr;
+  const [year, month, date] = day.split("-").map(Number);
+  return { ...schedule, [WEEKDAYS[(new Date(year, month - 1, date).getDay() + 6) % 7]]: true };
+}
+
 async function taskSetRecurrence(payload) {
+  if (payload && payload.schedule) {
+    return { repeatCfgId: await addRepeatSchedule(payload.taskId, payload.schedule), created: true, via: "plugin" };
+  }
   assertDispatchActionAvailable();
   const taskId = valueOf(payload || {}, "taskId", "task_id");
   if (!taskId) throw typedError("INVALID_REQUEST", "taskId is required", false);
@@ -176,6 +227,9 @@ async function taskSetRecurrence(payload) {
 }
 
 async function taskUpdateRecurrence(payload) {
+  if (payload && payload.schedule) {
+    return { repeatCfgId: await updateRepeatSchedule(payload.taskId, payload.schedule), updated: true, via: "plugin" };
+  }
   assertDispatchActionAvailable();
   const taskId = valueOf(payload || {}, "taskId", "task_id");
   if (!taskId) throw typedError("INVALID_REQUEST", "taskId is required", false);
@@ -209,11 +263,13 @@ async function taskDeleteRecurrence(payload) {
 
 // Repeat-config fields stock v20 accepts on POST/PATCH /task-repeat-cfgs.
 // Mirrors restRecurrenceWritableFields in internal/bridge/recurrence.go.
-const REST_WRITABLE_FIELDS = ["quickSetting", "startDate", "repeatCycle", "repeatEvery", ...WEEKDAYS, "isPaused", "skipOverdue"];
+const REST_WRITABLE_FIELDS = ["quickSetting", "startDate", "repeatCycle", "repeatEvery", ...WEEKDAYS, "repeatFromCompletionDate", "isPaused", "skipOverdue", "repeatUntilDay"];
 
 function writableFields() {
-  // Stock v20 refuses the plugin's repeat-config dispatches.
-  return { localRest: [...REST_WRITABLE_FIELDS], plugin: [] };
+  // From v20.1 the plugin API writes the same fields. v20.0 refuses the
+  // plugin's repeat-config dispatches and has no method for them.
+  const canWrite = typeof PluginAPI.updateTaskRepeatCfg === "function";
+  return { localRest: [...REST_WRITABLE_FIELDS], plugin: canWrite ? [...REST_WRITABLE_FIELDS] : [] };
 }
 
 async function readRepeatCfgs() {
@@ -307,10 +363,13 @@ function buildRepeatRecurrence(repeat, { startDate, startTime }) {
 }
 
 module.exports = {
+  addRepeatSchedule,
   buildRepeatRecurrence,
+  requireRepeatMethod,
   taskDeleteRecurrence,
   taskGetRecurrence,
   taskListRecurrences,
   taskSetRecurrence,
   taskUpdateRecurrence,
+  withStartWeekday,
 };

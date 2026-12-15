@@ -1,7 +1,7 @@
 const { typedError } = require("../errors");
 const { findTask, getDayContext, getTasksBySource, isLocalDateString, valueOf } = require("./task-common");
 const { clearPatch, dayOnlyPatch, hasScheduleInput, scheduleWrite } = require("./task-schedule-write");
-const { scheduleDayIn, taskSchedule } = require("./task-shape");
+const { priorityInput, scheduleDayIn, taskSchedule } = require("./task-shape");
 
 const ARCHIVE_UNAVAILABLE_MESSAGE =
   "True archive needs Local REST: set SP_LOCAL_REST_URL (stock v20: http://127.0.0.1:3876) and SP_LOCAL_REST_TOKEN for the MCP server. Pass allowDoneFallback:true only if marking the task done is acceptable.";
@@ -13,13 +13,14 @@ async function taskUpdate(payload) {
   if (!payload.taskId) {
     throw typedError("INVALID_REQUEST", "taskId is required", false);
   }
-  if (["deadlineDay", "deadlineWithTime", "deadlineRemindAt"].some((key) => key in payload)) {
+  if (["deadlineDay", "deadlineWithTime", "deadlineRemindAt", "isBacklog"].some((key) => key in payload)) {
     // The MCP server sends deadline edits to Local REST; a plain plugin update
     // would skip the app's deadline planning.
-    throw typedError("UNSUPPORTED_ACTION", "Deadlines need Local REST (SP_LOCAL_REST_URL and SP_LOCAL_REST_TOKEN). Nothing was changed.", false);
+    throw typedError("UNSUPPORTED_ACTION", "Deadlines and isBacklog need Local REST (SP_LOCAL_REST_URL and SP_LOCAL_REST_TOKEN). Nothing was changed.", false);
   }
   const updates = { ...payload };
   delete updates.taskId;
+  if (updates.priority !== undefined) updates.priority = priorityInput(updates.priority);
   const input = {};
   for (const key of ["dueDay", "dueWithTime", "plannedAt"]) {
     if (Object.prototype.hasOwnProperty.call(updates, key)) {
@@ -350,11 +351,13 @@ function mapTaskUpdate(item) {
     ["timeSpent", "time_spent"],
     ["tagIds", "tag_ids"],
     ["projectId", "project_id"],
+    ["priority", "priority"],
   ];
   for (const [camelName, snakeName] of mappings) {
     const value = valueOf(item, camelName, snakeName);
     if (value !== undefined) data[camelName] = camelName === "dueDay" && value === "" ? null : value;
   }
+  if (data.priority !== undefined) data.priority = priorityInput(data.priority);
   if (typeof data.isDone === "boolean") data.doneOn = data.isDone ? Date.now() : null;
   return data;
 }

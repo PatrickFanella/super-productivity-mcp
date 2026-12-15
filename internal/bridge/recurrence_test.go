@@ -190,6 +190,9 @@ func (s *repeatServer) validWrite(w http.ResponseWriter, body map[string]any, cr
 			schedule = true
 		case "repeatCycle", "repeatEvery", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday":
 			schedule, custom = true, true
+		case "repeatFromCompletionDate":
+			schedule = true
+			custom = custom || body[k] == true
 		}
 	}
 	if !creating && schedule && !hasQS {

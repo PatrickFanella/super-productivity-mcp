@@ -59,8 +59,10 @@ var restRoutes = map[string]route{
 	"task.listRecurrences": {rest: listRecurrences},
 	"task.getRecurrence":   {rest: getRecurrence},
 
-	"task.setRecurrence":    {rest: setRecurrence, needsREST: true},
-	"task.updateRecurrence": {rest: updateRecurrence, needsREST: true},
+	// Without REST these two use the plugin API's repeat methods; see
+	// pluginRecurrence.
+	"task.setRecurrence":    {rest: setRecurrence},
+	"task.updateRecurrence": {rest: updateRecurrence},
 	"task.deleteRecurrence": {rest: deleteRecurrence, needsREST: true},
 }
 
@@ -117,26 +119,37 @@ func (r *Router) RESTError() error { return r.restErr }
 
 // Call delivers req through the adapter its action is routed to.
 func (r *Router) Call(ctx context.Context, req domain.Request) (domain.Response, error) {
+	if v, ok := req.Payload["isBacklog"]; ok && req.Action == "task.create" {
+		placed, isBool := v.(bool)
+		if !isBool {
+			return domain.Response{}, invalid("isBacklog must be true or false")
+		}
+		if placed {
+			return r.createInBacklog(ctx, req)
+		}
+		req.Payload = cloneWith(req.Payload, nil)
+		delete(req.Payload, "isBacklog")
+	}
 	// create_task with repeat attaches the recurrence through REST after the
-	// plugin creates the task; without REST it needs the legacy plugin route.
+	// plugin creates the task; without REST the plugin does both.
 	if req.Action == "task.create" && req.Payload["repeat"] != nil && !r.legacyRecurrence {
 		if r.restErr != nil {
 			return domain.Response{}, r.restErr
 		}
 		if r.rest == nil {
-			return domain.Response{}, domain.TypedError{
-				Code:    "UNSUPPORTED_ACTION",
-				Message: "repeat needs Local REST (SP_LOCAL_REST_URL and SP_LOCAL_REST_TOKEN) on stock Super Productivity v20; create the task without repeat, or use SP_MCP_RECURRENCE_ROUTE=plugin on a patched build. Nothing was created.",
-			}
+			return r.createWithPluginRepeat(ctx, req)
 		}
 		return r.createWithRepeat(ctx, req)
 	}
 	if req.Action == "counter.history" {
 		return r.habitHistory(ctx, req)
 	}
-	// A deadline edit goes, whole, through the app's deadline-aware REST path.
-	if req.Action == "task.update" && hasDeadline(req.Payload) {
-		return r.updateWithDeadline(ctx, req)
+	if (req.Action == "task.setRecurrence" || req.Action == "task.updateRecurrence") && r.rest == nil && r.restErr == nil && !r.legacyRecurrence {
+		return r.pluginRecurrence(ctx, req)
+	}
+	// A deadline or backlog edit goes, whole, through the app's deadline-aware REST path.
+	if req.Action == "task.update" && needsRESTUpdate(req.Payload) {
+		return r.updateThroughREST(ctx, req)
 	}
 	// Status and capabilities describe both adapters, so the router answers
 	// them itself with bounded probes. bridge.health stays plugin-only.

@@ -209,6 +209,16 @@
 
   async function taskCreate(payload) {
     const built = await buildTaskData(payload);
+    if (payload.repeatSchedule) {
+      requireRepeatMethod('addTaskRepeatCfg');
+      const created = await createTask(built);
+      try {
+        const schedule = await withStartWeekday(payload.repeatSchedule, built);
+        return { ...created, repeatCfgId: await addRepeatSchedule(created.taskId, schedule) };
+      } catch (error) {
+        return { ...created, recurrenceError: { code: (error && error.code) || 'RECURRENCE_FAILED', message: (error && error.message) || String(error) } };
+      }
+    }
     // Validate recurrence before the task exists, so a bad repeat argument
     // never leaves a half-made task behind.
     const recurrence = payload.repeat
@@ -287,7 +297,8 @@
       dueWithTime = due.dueWithTime;
     }
     if (dueWithTime != null) delete data.dueDay;
-    return { data, dueWithTime: dueWithTime == null ? null : dueWithTime };
+    const priority = payload.priority === undefined ? null : priorityInput(payload.priority);
+    return { data, dueWithTime: dueWithTime == null ? null : dueWithTime, priority };
   }
 
   async function createTask(built) {
@@ -300,24 +311,39 @@
         out.scheduleError = { code: (error && error.code) || 'SCHEDULE_FAILED', message: (error && error.message) || String(error) };
       }
     }
+    // PluginAPI.addTask has no priority either.
+    if (built.priority != null) {
+      try {
+        await PluginAPI.updateTask(taskId, { priority: built.priority });
+      } catch (error) {
+        out.priorityError = { code: (error && error.code) || 'PRIORITY_FAILED', message: (error && error.message) || String(error) };
+      }
+    }
     return out;
   }
 
   async function taskCreateWithSubtasks(payload) {
     if (!Array.isArray(payload && payload.subtasks)) throw typedError('INVALID_REQUEST', 'subtasks must be an array', false);
     if (payload.subtasks.some((subtask) => (valueOf(subtask || {}, 'tagIds', 'tag_ids') || []).length > 0)) throw typedError('INVALID_REQUEST', 'Subtasks cannot have their own tags; tag the parent task instead', false);
+    for (const subtask of payload.subtasks) {
+      if (subtask && subtask.priority !== undefined) priorityInput(subtask.priority);
+    }
     const parent = await createTask(await buildTaskData(payload));
     const parentId = parent.taskId;
     const subtaskIds = [];
     const scheduleErrors = [];
+    const priorityErrors = [];
+    if (parent.priorityError) priorityErrors.push(Object.assign({ taskId: parentId }, parent.priorityError));
     for (const subtask of payload.subtasks) {
       const child = await createTask(await buildTaskData(Object.assign({}, subtask, { parentId })));
       subtaskIds.push(child.taskId);
+      if (child.priorityError) priorityErrors.push(Object.assign({ taskId: child.taskId }, child.priorityError));
       if (child.scheduleError) scheduleErrors.push(Object.assign({ taskId: child.taskId }, child.scheduleError));
     }
     const out = { parentId, subtaskIds };
     if (parent.scheduleError) scheduleErrors.unshift(Object.assign({ taskId: parentId }, parent.scheduleError));
     if (scheduleErrors.length) out.scheduleErrors = scheduleErrors;
+    if (priorityErrors.length) out.priorityErrors = priorityErrors;
     return out;
   }
 
@@ -575,9 +601,10 @@
 
   async function taskUpdate(payload) {
     if (!payload.taskId) throw typedError('INVALID_REQUEST', 'taskId is required', false);
-    if (['deadlineDay', 'deadlineWithTime', 'deadlineRemindAt'].some((key) => key in payload)) throw typedError('UNSUPPORTED_ACTION', 'Deadlines need Local REST (SP_LOCAL_REST_URL and SP_LOCAL_REST_TOKEN). Nothing was changed.', false);
+    if (['deadlineDay', 'deadlineWithTime', 'deadlineRemindAt', 'isBacklog'].some((key) => key in payload)) throw typedError('UNSUPPORTED_ACTION', 'Deadlines and isBacklog need Local REST (SP_LOCAL_REST_URL and SP_LOCAL_REST_TOKEN). Nothing was changed.', false);
     const updates = Object.assign({}, payload);
     delete updates.taskId;
+    if (updates.priority !== undefined) updates.priority = priorityInput(updates.priority);
     const input = {};
     for (const key of ['dueDay', 'dueWithTime', 'plannedAt']) {
       if (Object.prototype.hasOwnProperty.call(updates, key)) { input[key] = updates[key]; delete updates[key]; }
@@ -858,7 +885,58 @@
     return recurrence;
   }
 
+  // Repeat writes through the plugin API (v20.1). The MCP server validates and
+  // builds `schedule`; it uses this path only without Local REST.
+  function requireRepeatMethod(name) {
+    if (typeof PluginAPI[name] !== 'function') {
+      throw typedError('UNSUPPORTED_ACTION', 'Writing recurrences without Local REST needs Super Productivity v20.1 or newer. Update the app, or set SP_LOCAL_REST_URL and SP_LOCAL_REST_TOKEN. Nothing was changed.', false);
+    }
+  }
+
+  // The app rejects with 'CODE: message' for a refused write. Anything else may
+  // have been applied.
+  function repeatWriteError(error) {
+    const message = (error && error.message) || String(error);
+    const match = /^([A-Z][A-Z_]+): ([\s\S]*)$/.exec(message);
+    if (!match) return typedError('OUTCOME_UNKNOWN', 'The app did not confirm the repeat config (' + message + '). Check it with get_task_recurrence before retrying.', false);
+    return typedError(match[1] === 'INVALID_INPUT' ? 'INVALID_REQUEST' : match[1], match[2], false);
+  }
+
+  async function addRepeatSchedule(taskId, schedule) {
+    requireRepeatMethod('addTaskRepeatCfg');
+    try {
+      return await PluginAPI.addTaskRepeatCfg(taskId, schedule);
+    } catch (error) {
+      throw repeatWriteError(error);
+    }
+  }
+
+  async function updateRepeatSchedule(taskId, schedule) {
+    requireRepeatMethod('updateTaskRepeatCfg');
+    const task = await findTask(taskId);
+    if (!task) throw typedError('TASK_NOT_FOUND', 'Task ' + taskId + ' not found', false);
+    if (!task.repeatCfgId) throw typedError('TASK_NOT_RECURRING', 'Task ' + taskId + ' has no repeatCfgId', false);
+    try {
+      await PluginAPI.updateTaskRepeatCfg(task.repeatCfgId, schedule);
+    } catch (error) {
+      throw repeatWriteError(error);
+    }
+    return task.repeatCfgId;
+  }
+
+  // A weekly repeat every N weeks needs a weekday. The MCP server leaves it out
+  // when only the created task shows the day.
+  async function withStartWeekday(schedule, built) {
+    if (schedule.repeatCycle !== 'WEEKLY' || WEEKDAYS.some((day) => day in schedule)) return schedule;
+    const day = built.dueWithTime != null ? localDateStr(new Date(built.dueWithTime)) : built.data.dueDay || (await getDayContext()).todayStr;
+    const [year, month, date] = day.split('-').map(Number);
+    return { ...schedule, [WEEKDAYS[(new Date(year, month - 1, date).getDay() + 6) % 7]]: true };
+  }
+
   async function taskSetRecurrence(payload) {
+    if (payload && payload.schedule) {
+      return { repeatCfgId: await addRepeatSchedule(payload.taskId, payload.schedule), created: true, via: 'plugin' };
+    }
     assertDispatchActionAvailable();
     const taskId = valueOf(payload || {}, 'taskId', 'task_id');
     if (!taskId) throw typedError('INVALID_REQUEST', 'taskId is required', false);
@@ -879,6 +957,9 @@
   }
 
   async function taskUpdateRecurrence(payload) {
+    if (payload && payload.schedule) {
+      return { repeatCfgId: await updateRepeatSchedule(payload.taskId, payload.schedule), updated: true, via: 'plugin' };
+    }
     assertDispatchActionAvailable();
     const taskId = valueOf(payload || {}, 'taskId', 'task_id');
     if (!taskId) throw typedError('INVALID_REQUEST', 'taskId is required', false);
@@ -913,8 +994,11 @@
   // Plugin path for get_task_recurrences / get_task_recurrence; the MCP
   // server reads /task-repeat-cfgs itself when Local REST is configured.
   // Mirrors plugin/bridge/actions/task-recurrence.js.
-  const REST_WRITABLE_FIELDS = ['quickSetting', 'startDate', 'repeatCycle', 'repeatEvery', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday', 'isPaused', 'skipOverdue'];
-  function recurrenceWritableFields() { return { localRest: REST_WRITABLE_FIELDS.slice(), plugin: [] }; }
+  const REST_WRITABLE_FIELDS = ['quickSetting', 'startDate', 'repeatCycle', 'repeatEvery', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday', 'repeatFromCompletionDate', 'isPaused', 'skipOverdue', 'repeatUntilDay'];
+  function recurrenceWritableFields() {
+    const canWrite = typeof PluginAPI.updateTaskRepeatCfg === 'function';
+    return { localRest: REST_WRITABLE_FIELDS.slice(), plugin: canWrite ? REST_WRITABLE_FIELDS.slice() : [] };
+  }
   async function readRepeatCfgs() {
     if (typeof PluginAPI.getAppState !== 'function') throw typedError('UNSUPPORTED_ACTION', 'Reading recurrences needs Local REST or PluginAPI.getAppState, which this Super Productivity runtime lacks', false);
     const state = await PluginAPI.getAppState();
@@ -1398,9 +1482,25 @@
   }
   // plannedAt stays as a compatibility field: the normalized time of a timed
   // task, null for day-only and unscheduled tasks.
+  // Priorities are low, medium and high to callers and 1, 2 and 3 in the app,
+  // as its own priority menu stores them. Older tasks can hold the names.
+  const PRIORITY_NAMES = ['low', 'medium', 'high'];
+
+  function priorityInput(value) {
+    if (value === null) return null;
+    const level = PRIORITY_NAMES.indexOf(value) + 1;
+    if (level === 0) throw typedError('INVALID_REQUEST', 'priority must be low, medium, high or null', false);
+    return level;
+  }
+
+  function priorityName(value) {
+    if (PRIORITY_NAMES.includes(value)) return value;
+    return PRIORITY_NAMES[value - 1] || null;
+  }
+
   function compactTaskSummary(task) {
     const schedule = taskSchedule(task);
-    return { id: task.id, title: task.title, projectId: task.projectId, parentId: task.parentId, dueDay: task.dueDay, dueWithTime: task.dueWithTime == null ? null : task.dueWithTime, plannedAt: schedule.at, scheduleKind: schedule.kind, scheduledDay: schedule.day, deadlineDay: task.deadlineDay == null ? null : task.deadlineDay, deadlineWithTime: task.deadlineWithTime == null ? null : task.deadlineWithTime, timeEstimate: task.timeEstimate, isDone: !!task.isDone, isArchived: !!task.isArchived, notesLength: String(task.notes || '').length };
+    return { id: task.id, title: task.title, projectId: task.projectId, parentId: task.parentId, dueDay: task.dueDay, dueWithTime: task.dueWithTime == null ? null : task.dueWithTime, plannedAt: schedule.at, scheduleKind: schedule.kind, scheduledDay: schedule.day, deadlineDay: task.deadlineDay == null ? null : task.deadlineDay, deadlineWithTime: task.deadlineWithTime == null ? null : task.deadlineWithTime, priority: priorityName(task.priority), timeEstimate: task.timeEstimate, isDone: !!task.isDone, isArchived: !!task.isArchived, notesLength: String(task.notes || '').length };
   }
   function hasSuspiciousDatesOrEstimates(task) {
     const tenYears = Date.now() + 10 * 365 * 86400000;
@@ -1621,12 +1721,13 @@
     const data = {};
     const mappings = [
       ['title', 'title'], ['notes', 'notes'], ['isDone', 'is_done'], ['dueDay', 'due_day'], ['dueWithTime', 'due_with_time'], ['plannedAt', 'planned_at'],
-      ['timeEstimate', 'time_estimate'], ['timeSpent', 'time_spent'], ['tagIds', 'tag_ids'], ['projectId', 'project_id']
+      ['timeEstimate', 'time_estimate'], ['timeSpent', 'time_spent'], ['tagIds', 'tag_ids'], ['projectId', 'project_id'], ['priority', 'priority']
     ];
     for (const pair of mappings) {
       const value = valueOf(item, pair[0], pair[1]);
       if (value !== undefined) data[pair[0]] = pair[0] === 'dueDay' && value === '' ? null : value;
     }
+    if (data.priority !== undefined) data.priority = priorityInput(data.priority);
     if (typeof data.isDone === 'boolean') data.doneOn = data.isDone ? Date.now() : null;
     return data;
   }
@@ -1793,6 +1894,9 @@ async function attachGitea(payload = {}) {
 }
 
 
+  const SYNC_WAIT_MS = 20000;
+  const SYNC_NOTE = 'The app does not report whether the sync succeeded; check its sync icon. Nothing happens when no sync provider is set up.';
+
   function habitHistory(counters, payload) {
     const counterId = payload && (payload.counterId || payload.counter_id || payload.id);
     const startDate = payload && (payload.startDate || payload.start_date);
@@ -1958,6 +2062,20 @@ async function attachGitea(payload = {}) {
     'bridge.debugDirectories': async () => ({ ok: true, dirs }),
     'bridge.capabilities': async () => ({ supportedActions, pluginVersion: '0.2.0', protocolVersion: PROTOCOL_VERSION }),
     // Focus state comes from Local REST GET /focus, read by the MCP server.
+    // The app resolves this for skipped and failed syncs too, so it only confirms
+    // the request. Waiting is capped below the MCP server's default timeout.
+    'bridge.triggerSync': async () => {
+      if (typeof PluginAPI.triggerSync !== 'function') throw typedError('UNSUPPORTED_ACTION', 'PluginAPI.triggerSync is not available in this Super Productivity runtime', false);
+      const sync = PluginAPI.triggerSync();
+      let timer;
+      const waited = new Promise((resolve) => {
+        timer = setTimeout(() => resolve(false), SYNC_WAIT_MS);
+      });
+      const finished = await Promise.race([sync.then(() => true), waited]);
+      clearTimeout(timer);
+      sync.catch(() => {});
+      return { requested: true, finished, note: SYNC_NOTE };
+    },
     'focus.state': async () => { throw typedError('UNSUPPORTED_ACTION', 'Reading focus state needs Local REST (SP_LOCAL_REST_URL and SP_LOCAL_REST_TOKEN)', false); },
   };
 

@@ -196,12 +196,35 @@ func TestCreateWithRepeatKeepsTheTaskWhenAttachFails(t *testing.T) {
 	}
 }
 
-func TestCreateWithRepeatWithoutRESTCreatesNothing(t *testing.T) {
+func TestCreateWithRepeatWithoutRESTSendsABuiltSchedule(t *testing.T) {
 	p := &createPlugin{}
 	r := NewWith(nil, func() (domain.Bridge, error) { return p, nil })
-	_, err := call(r, "task.create", map[string]any{"title": "Fixture", "repeat": map[string]any{"cycle": "daily"}})
-	if got := code(t, err); got != "UNSUPPORTED_ACTION" {
-		t.Fatalf("code = %s", got)
+	for _, c := range []struct{ payload, want map[string]any }{
+		{map[string]any{"repeat": map[string]any{"cycle": "daily"}}, map[string]any{"quickSetting": "DAILY"}},
+		{map[string]any{"dueDate": "2026-11-12", "repeat": map[string]any{"cycle": "daily", "every": float64(3)}},
+			map[string]any{"quickSetting": "CUSTOM", "repeatCycle": "DAILY", "repeatEvery": float64(3), "startDate": "2026-11-12"}},
+		// The day may come from the title: the plugin fills it in.
+		{map[string]any{"repeat": map[string]any{"cycle": "weekly", "every": float64(2)}},
+			map[string]any{"quickSetting": "CUSTOM", "repeatCycle": "WEEKLY", "repeatEvery": float64(2)}},
+	} {
+		p.calls = nil
+		c.payload["title"] = "Fixture"
+		if _, err := call(r, "task.create", c.payload); err != nil {
+			t.Fatal(err)
+		}
+		if len(p.calls) != 1 || p.calls[0].Payload["repeat"] != nil || !reflect.DeepEqual(p.calls[0].Payload["repeatSchedule"], c.want) {
+			t.Fatalf("calls %#v, want schedule %#v", p.calls, c.want)
+		}
+	}
+	p.calls = nil
+	for _, payload := range []map[string]any{
+		{"title": "Fixture", "repeat": map[string]any{"cycle": "hourly"}},
+		{"title": "Fixture", "parentId": "x", "repeat": map[string]any{"cycle": "daily"}},
+		{"title": "Fixture", "dueDate": "2026-02-30", "repeat": map[string]any{"cycle": "weekly", "every": float64(2)}},
+	} {
+		if _, err := call(r, "task.create", payload); code(t, err) != "INVALID_REQUEST" {
+			t.Errorf("%v: %v", payload, err)
+		}
 	}
 	if len(p.calls) != 0 {
 		t.Fatalf("plugin called: %#v", p.calls)

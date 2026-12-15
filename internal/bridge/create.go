@@ -90,6 +90,87 @@ func compactRepeatBody(repeat map[string]any, startDay func() (string, error)) (
 	return body, nil
 }
 
+// createWithPluginRepeat is createWithRepeat without Local REST: the plugin
+// checks for PluginAPI.addTaskRepeatCfg (v20.1), creates the task and attaches
+// the schedule built here. A weekly repeat every N weeks without weekdays or a
+// dueDate is sent without weekdays; the plugin fills in the created task's day,
+// which a title such as "@fri" may have set.
+func (r *Router) createWithPluginRepeat(ctx context.Context, req domain.Request) (domain.Response, error) {
+	repeat, ok := req.Payload["repeat"].(map[string]any)
+	if !ok {
+		return domain.Response{}, invalid("repeat must be an object")
+	}
+	if stringArg(req.Payload, "parentId", "parent_id") != "" {
+		return domain.Response{}, invalid("A subtask cannot repeat; create a top-level task with repeat, or drop parentId")
+	}
+	dueDate := stringArg(req.Payload, "dueDate", "due_date")
+	if dueDate != "" && !validDate(dueDate) {
+		return domain.Response{}, invalid("dueDate must be a calendar day as YYYY-MM-DD")
+	}
+	dayUnknown := false
+	body, err := compactRepeatBody(repeat, func() (string, error) {
+		if dueDate != "" {
+			return dueDate, nil
+		}
+		dayUnknown = true
+		return "2000-01-03", nil
+	})
+	if err != nil {
+		return domain.Response{}, err
+	}
+	if dayUnknown {
+		for _, d := range weekdays {
+			delete(body, d)
+		}
+	}
+	if dueDate != "" && stringArg(req.Payload, "dueTime", "due_time") == "" {
+		body["startDate"] = dueDate
+	}
+	plugin, err := r.pluginBridge()
+	if err != nil {
+		return domain.Response{}, err
+	}
+	payload := cloneWith(req.Payload, map[string]any{"repeatSchedule": body})
+	delete(payload, "repeat")
+	return plugin.Call(ctx, domain.Request{Action: "task.create", Payload: payload})
+}
+
+// createInBacklog creates the task, then moves it to its project's backlog
+// through Local REST. Once the task exists a failed move is reported as
+// backlogError next to its id, so nobody retries the creation.
+func (r *Router) createInBacklog(ctx context.Context, req domain.Request) (domain.Response, error) {
+	if stringArg(req.Payload, "parentId", "parent_id") != "" {
+		return domain.Response{}, invalid("A subtask cannot be placed in a backlog; drop isBacklog or parentId")
+	}
+	if r.restErr != nil {
+		return domain.Response{}, r.restErr
+	}
+	if r.rest == nil {
+		return domain.Response{}, domain.TypedError{Code: "UNSUPPORTED_ACTION", Message: "isBacklog needs Local REST (SP_LOCAL_REST_URL and SP_LOCAL_REST_TOKEN). Nothing was created."}
+	}
+	if _, err := readStatus(ctx, r.rest); err != nil {
+		return domain.Response{}, err
+	}
+	payload := cloneWith(req.Payload, nil)
+	delete(payload, "isBacklog")
+	created, err := r.Call(ctx, domain.Request{Action: req.Action, Payload: payload})
+	if err != nil {
+		return domain.Response{}, err
+	}
+	taskID, _ := created.Result["taskId"].(string)
+	if taskID == "" {
+		return created, nil
+	}
+	result := cloneWith(created.Result, nil)
+	if _, err := r.updateThroughREST(ctx, domain.Request{Action: "task.update", Payload: map[string]any{"taskId": taskID, "isBacklog": true}}); err != nil {
+		te := asTyped(err)
+		result["backlogError"] = map[string]any{"code": te.Code, "message": te.Message}
+	} else {
+		result["isBacklog"] = true
+	}
+	return domain.Response{Result: result}, nil
+}
+
 func (r *Router) createWithRepeat(ctx context.Context, req domain.Request) (domain.Response, error) {
 	repeat, ok := req.Payload["repeat"].(map[string]any)
 	if !ok {

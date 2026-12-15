@@ -32,6 +32,10 @@ func TestSetRecurrenceMapsToStockV20Schedules(t *testing.T) {
 			map[string]any{"taskId": "fx-day-today", "quickSetting": "CUSTOM", "repeatCycle": "WEEKLY", "repeatEvery": float64(2), "tuesday": true, "thursday": true, "skipOverdue": false}},
 		{"nth weekday monthly", map[string]any{"repeatCycle": "MONTHLY", "quickSetting": "MONTHLY_NTH_WEEKDAY", "startDate": "2026-11-09"},
 			map[string]any{"taskId": "fx-day-today", "quickSetting": "MONTHLY_NTH_WEEKDAY", "startDate": "2026-11-09"}},
+		{"from completion", map[string]any{"repeatCycle": "DAILY", "repeat_from_completion_date": true, "repeat_until_day": "2026-12-31"},
+			map[string]any{"taskId": "fx-day-today", "quickSetting": "CUSTOM", "repeatCycle": "DAILY", "repeatFromCompletionDate": true, "repeatUntilDay": "2026-12-31"}},
+		{"defaults stay out for v20.0", map[string]any{"repeatCycle": "DAILY", "repeatFromCompletionDate": false, "repeatUntilDay": nil},
+			map[string]any{"taskId": "fx-day-today", "quickSetting": "DAILY"}},
 		{"weekdays preset", map[string]any{"repeatCycle": "WEEKLY", "quickSetting": "MONDAY_TO_FRIDAY", "isPaused": true},
 			map[string]any{"taskId": "fx-day-today", "quickSetting": "MONDAY_TO_FRIDAY", "isPaused": true}},
 	}
@@ -66,7 +70,9 @@ func TestUnsupportedRecurrenceInputMakesNoRequest(t *testing.T) {
 		{"task.setRecurrence", map[string]any{"taskId": "fx-day-today", "recurrence": map[string]any{"repeatCycle": "DAILY", "startTime": "09:00"}}, "UNSUPPORTED_FIELD"},
 		{"task.setRecurrence", map[string]any{"taskId": "fx-day-today", "recurrence": map[string]any{"repeatCycle": "WEEKLY", "wait_for_completion": true}}, "UNSUPPORTED_FIELD"},
 		{"task.setRecurrence", map[string]any{"taskId": "fx-day-today", "recurrence": map[string]any{"repeatCycle": "DAILY", "subTaskTemplates": []any{map[string]any{"title": "x"}}}}, "UNSUPPORTED_FIELD"},
-		{"task.setRecurrence", map[string]any{"taskId": "fx-day-today", "recurrence": map[string]any{"repeatCycle": "DAILY", "repeatFromCompletionDate": true}}, "UNSUPPORTED_FIELD"},
+		{"task.setRecurrence", map[string]any{"taskId": "fx-day-today", "recurrence": map[string]any{"repeatCycle": "DAILY", "quickSetting": "DAILY", "repeatFromCompletionDate": true}}, "INVALID_REQUEST"},
+		{"task.setRecurrence", map[string]any{"taskId": "fx-day-today", "recurrence": map[string]any{"repeatCycle": "DAILY", "repeatUntilDay": "2026-02-30"}}, "INVALID_REQUEST"},
+		{"task.updateRecurrence", map[string]any{"taskId": "fx-recurring", "changes": map[string]any{"resumeOnDay": "2026-12-20"}}, "UNSUPPORTED_FIELD"},
 		{"task.setRecurrence", map[string]any{"taskId": "fx-day-today", "recurrence": map[string]any{"repeatCycle": "DAILY", "quickSetting": "DAILY", "repeatEvery": float64(2)}}, "INVALID_REQUEST"},
 		{"task.setRecurrence", map[string]any{"taskId": "fx-day-today", "recurrence": map[string]any{"repeatCycle": "DAILY", "isPaused": true, "is_paused": false}}, "INVALID_REQUEST"},
 		{"task.updateRecurrence", map[string]any{"taskId": "fx-recurring", "changes": map[string]any{"notes": "x"}}, "UNSUPPORTED_FIELD"},
@@ -165,12 +171,13 @@ func TestRecurrenceWriteFailuresAfterSendingAreNotRetried(t *testing.T) {
 	}
 }
 
-func TestRecurrenceWritesWithoutRESTDoNotReachThePlugin(t *testing.T) {
+func TestInvalidRecurrenceWritesWithoutRESTDoNotReachThePlugin(t *testing.T) {
 	r := NewWith(nil, unavailablePlugin(t))
-	for _, action := range []string{"task.setRecurrence", "task.updateRecurrence", "task.deleteRecurrence"} {
+	// Only deleting still needs REST; the other two are validated first.
+	for action, want := range map[string]string{"task.setRecurrence": "INVALID_REQUEST", "task.updateRecurrence": "INVALID_REQUEST", "task.deleteRecurrence": "UNSUPPORTED_ACTION"} {
 		_, err := call(r, action, map[string]any{"taskId": "x"})
-		if got := code(t, err); got != "UNSUPPORTED_ACTION" {
-			t.Errorf("%s: code = %s", action, got)
+		if got := code(t, err); got != want {
+			t.Errorf("%s: code = %s, want %s", action, got, want)
 		}
 	}
 }

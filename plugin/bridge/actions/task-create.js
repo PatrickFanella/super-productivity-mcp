@@ -1,7 +1,8 @@
 const { typedError } = require("../errors");
 const { parseDueAndEstimate, parseTaskShortSyntax } = require("./task-short-syntax");
 const { localDateStr, mergeUnique, valueOf } = require("./task-common");
-const { buildRepeatRecurrence, taskSetRecurrence } = require("./task-recurrence");
+const { addRepeatSchedule, buildRepeatRecurrence, requireRepeatMethod, taskSetRecurrence, withStartWeekday } = require("./task-recurrence");
+const { priorityInput } = require("./task-shape");
 const { hostTimeZone, resolveZonedWallTime } = require("./task-schedule");
 
 const DUE_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -71,7 +72,8 @@ async function buildTaskData(payload) {
   }
   // A timed task is filed by its time: v20 keeps dueDay empty for it.
   if (dueWithTime != null) delete data.dueDay;
-  return { data, dueWithTime: dueWithTime ?? null };
+  const priority = payload.priority === undefined ? null : priorityInput(payload.priority);
+  return { data, dueWithTime: dueWithTime ?? null, priority };
 }
 
 // createTask adds the task, then sets its time. If the time cannot be set,
@@ -87,11 +89,29 @@ async function createTask(built) {
       out.scheduleError = { code: error?.code || "SCHEDULE_FAILED", message: error?.message || String(error) };
     }
   }
+  // PluginAPI.addTask has no priority either.
+  if (built.priority != null) {
+    try {
+      await PluginAPI.updateTask(taskId, { priority: built.priority });
+    } catch (error) {
+      out.priorityError = { code: error?.code || "PRIORITY_FAILED", message: error?.message || String(error) };
+    }
+  }
   return out;
 }
 
 async function taskCreate(payload) {
   const built = await buildTaskData(payload);
+  if (payload.repeatSchedule) {
+    requireRepeatMethod("addTaskRepeatCfg");
+    const created = await createTask(built);
+    try {
+      const schedule = await withStartWeekday(payload.repeatSchedule, built);
+      return { ...created, repeatCfgId: await addRepeatSchedule(created.taskId, schedule) };
+    } catch (error) {
+      return { ...created, recurrenceError: { code: error?.code || "RECURRENCE_FAILED", message: error?.message || String(error) } };
+    }
+  }
   // Validate recurrence before the task exists, so a bad repeat argument
   // never leaves a half-made task behind.
   const recurrence = payload.repeat
@@ -125,18 +145,26 @@ async function taskCreateWithSubtasks(payload) {
   if (payload.subtasks.some((subtask) => (valueOf(subtask || {}, "tagIds", "tag_ids") || []).length > 0)) {
     throw typedError("INVALID_REQUEST", "Subtasks cannot have their own tags; tag the parent task instead", false);
   }
+  // Refuse a bad priority before creating anything.
+  for (const subtask of payload.subtasks) {
+    if (subtask && subtask.priority !== undefined) priorityInput(subtask.priority);
+  }
   const parent = await createTask(await buildTaskData(payload));
   const parentId = parent.taskId;
   const subtaskIds = [];
   const scheduleErrors = [];
+  const priorityErrors = [];
+  if (parent.priorityError) priorityErrors.push({ taskId: parentId, ...parent.priorityError });
   for (const subtask of payload.subtasks) {
     const child = await createTask(await buildTaskData({ ...subtask, parentId }));
     subtaskIds.push(child.taskId);
+    if (child.priorityError) priorityErrors.push({ taskId: child.taskId, ...child.priorityError });
     if (child.scheduleError) scheduleErrors.push({ taskId: child.taskId, ...child.scheduleError });
   }
   const out = { parentId, subtaskIds };
   if (parent.scheduleError) scheduleErrors.unshift({ taskId: parentId, ...parent.scheduleError });
   if (scheduleErrors.length) out.scheduleErrors = scheduleErrors;
+  if (priorityErrors.length) out.priorityErrors = priorityErrors;
   return out;
 }
 

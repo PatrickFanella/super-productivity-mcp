@@ -1,3 +1,5 @@
+const { typedError } = require("../errors");
+
 async function withSyntheticTaskFields(tasks) {
   const byId = new Map(tasks.map((task) => [task.id, task]));
   const projects = typeof PluginAPI.getAllProjects === "function" ? await PluginAPI.getAllProjects() : [];
@@ -83,6 +85,7 @@ function compactTaskSummary(task) {
     scheduledDay: schedule.day,
     deadlineDay: task.deadlineDay ?? null,
     deadlineWithTime: task.deadlineWithTime ?? null,
+    priority: priorityName(task.priority),
     timeEstimate: task.timeEstimate,
     isDone: !!task.isDone,
     isArchived: !!task.isArchived,
@@ -155,6 +158,22 @@ function scheduleDayIn(schedule, startOfNextDayDiffMs) {
   return localDateStr(new Date(schedule.at - (Number(startOfNextDayDiffMs) || 0)));
 }
 
+// Priorities are low, medium and high to callers and 1, 2 and 3 in the app,
+// as its own priority menu stores them. Older tasks can hold the names.
+const PRIORITY_NAMES = ["low", "medium", "high"];
+
+function priorityInput(value) {
+  if (value === null) return null;
+  const level = PRIORITY_NAMES.indexOf(value) + 1;
+  if (level === 0) throw typedError("INVALID_REQUEST", "priority must be low, medium, high or null", false);
+  return level;
+}
+
+function priorityName(value) {
+  if (PRIORITY_NAMES.includes(value)) return value;
+  return PRIORITY_NAMES[value - 1] || null;
+}
+
 module.exports = {
   appTodayDay,
   compactTaskSummary,
@@ -163,6 +182,8 @@ module.exports = {
   isLocalDateString,
   localDateStr,
   pickFields,
+  priorityInput,
+  priorityName,
   scheduleDayIn,
   scheduleFields,
   sortAndPageTasks,

@@ -27,6 +27,15 @@ Super Productivity v20. Nothing here comes from a real profile.
   - `src/app/features/simple-counter/simple-counter.model.ts`: simple counters.
   - `docs/wiki/3.01-API.md`: the documented Local REST API.
 
+Later additions were read from v20.3.2 and from commit
+`201c1cbf98` (72 commits after it); the fake PluginAPI stays v20.0.0-shaped, and
+tests add the newer methods:
+
+- v20.1.0: `repeatUntilDay` and `repeatFromCompletionDate` on repeat configs,
+  `PluginAPI.addTaskRepeatCfg` and `updateTaskRepeatCfg`.
+- v20.3.2: `priority` and `isBacklog` on REST task create and `PATCH`.
+- After v20.3.2: `trackingOnOtherDevice.isPausedForIdle` in `/status`.
+
 These are source observations. They are not runtime qualification against a
 running app.
 
@@ -82,8 +91,8 @@ from v20, not a regression; the issue that fixes it updates the test.
 | Archive | Fixed in #15: the Go server calls `POST /tasks/:id/archive` when Local REST is configured. Without REST both plugin projections fail with `UNSUPPORTED_ACTION`. | `POST /tasks/:id/archive`. | #15 |
 | Restore | Fixed in #25: the Go server calls `POST /tasks/:id/restore`. Without REST both plugin projections fail with `UNSUPPORTED_ACTION`. | `POST /tasks/:id/restore`. | #25 |
 | Tracking | Fixed in #16: the Go server uses `/status` and `/task-control`; the plugin uses `startTracking`/`stopTracking`. Before: start wrote `currentTimestamp`, which v20 ignores. | `startTracking` / `POST /task-control/current`. | #16 |
-| Recurrence | Fixed in #22 and #23: the Go server reads and writes `/task-repeat-cfgs`. The plugin's set, update and delete still dispatch actions stock v20 refuses; the router uses them only with `SP_MCP_RECURRENCE_ROUTE=plugin`. | `/task-repeat-cfgs`. | #22, #23 |
-| Create with repeat | Fixed in #24: the Go server validates, creates once through the plugin without `repeat`, then attaches through `POST /task-repeat-cfgs`. The plugin's own repeat path stays for `SP_MCP_RECURRENCE_ROUTE=plugin`. | Attach through REST. | #24 |
+| Recurrence | Fixed in #22 and #23: the Go server reads and writes `/task-repeat-cfgs`. Without REST, set and update use the official plugin methods (v20.1 or newer). The dispatch path, which stock v20 refuses, runs only with `SP_MCP_RECURRENCE_ROUTE=plugin`. | `/task-repeat-cfgs`. | #22, #23 |
+| Create with repeat | Fixed in #24: the Go server validates, creates once through the plugin without `repeat`, then attaches through `POST /task-repeat-cfgs`. Without REST, the server sends the plugin a built schedule instead. The plugin's older repeat path stays for `SP_MCP_RECURRENCE_ROUTE=plugin`. | Attach through REST. | #24 |
 | Time logging | Fixed in #28: the Go server calls `POST`/`PUT /tasks/:id/time`; without REST both plugin projections refuse. Before: add time patched `timeSpent` only. | `POST`/`PUT /tasks/:id/time` update the day. | #28 |
 | Worklog | Fixed in #29: counts leaf work once (90 min), includes archived work with `includeArchived:true`, and reports `coverage`. Before: 180 min, archived work skipped. | Count leaf work once. | #29 |
 | Capabilities | Fixed in #26: the Go router adds per-operation adapter, availability and limitations, and `get_status` reports each adapter. The plugin's own list is still the registered surface. | Report runtime availability. | #26 |

@@ -11,20 +11,22 @@ import (
 )
 
 // restRecurrenceWritableFields are the repeat-config fields stock v20 accepts
-// on POST and PATCH /task-repeat-cfgs (taskId is create-only). Every other
-// field, such as startTime, remindAt, notes, subTaskTemplates,
-// repeatFromCompletionDate, waitForCompletion or repeatUntilDay, can be read
-// but not written through a supported route. The plugin bridge mirrors this
+// on POST and PATCH /task-repeat-cfgs (taskId is create-only), and, from
+// v20.1, through PluginAPI.addTaskRepeatCfg and updateTaskRepeatCfg.
+// repeatFromCompletionDate and repeatUntilDay need v20.1; v20.0 answers them
+// with UNSUPPORTED_FIELD. Every other field, such as startTime, remindAt,
+// notes, subTaskTemplates, waitForCompletion or resumeOnDay, can be read but
+// not written through a supported route. The plugin bridge mirrors this
 // list in plugin/bridge/actions/task-recurrence.js.
 var restRecurrenceWritableFields = []string{
 	"quickSetting", "startDate", "repeatCycle", "repeatEvery",
 	"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
-	"isPaused", "skipOverdue",
+	"repeatFromCompletionDate", "isPaused", "skipOverdue", "repeatUntilDay",
 }
 
 // writableFields reports, per adapter, which repeat-config fields a write can
-// change. Stock v20 refuses the plugin's repeat-config dispatches, so the
-// plugin list is empty.
+// change. With Local REST configured the plugin is not asked what it can write,
+// so its list is empty here; the plugin's own reads report it.
 //
 // Results hold JSON-shaped values ([]any, not []string) because the MCP
 // adapter validates them against the catalog's output schema.

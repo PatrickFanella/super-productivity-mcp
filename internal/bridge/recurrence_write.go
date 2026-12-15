@@ -11,7 +11,8 @@ import (
 	"github.com/PatrickFanella/super-productivity-mcp/internal/localrest"
 )
 
-// Recurrence writes on stock v20 go through /task-repeat-cfgs, which accepts
+// Recurrence writes go through /task-repeat-cfgs or, without Local REST, the
+// plugin API's official repeat methods (v20.1). Both accept
 // only restRecurrenceWritableFields. Every request is validated in full
 // before anything is sent: an unsupported field fails with UNSUPPORTED_FIELD
 // and is never dropped silently.
@@ -26,6 +27,7 @@ var recurrenceKeyAliases = map[string]string{
 	"wait_for_completion":          "waitForCompletion",
 	"skip_overdue":                 "skipOverdue",
 	"repeat_from_completion_date":  "repeatFromCompletionDate",
+	"repeat_until_day":             "repeatUntilDay",
 	"default_estimate":             "defaultEstimate",
 	"tag_ids":                      "tagIds",
 	"project_id":                   "projectId",
@@ -90,7 +92,7 @@ func unsupportedFields(fields map[string]any) error {
 	sort.Strings(bad)
 	return domain.TypedError{
 		Code:    "UNSUPPORTED_FIELD",
-		Message: "Stock Super Productivity v20 cannot write " + strings.Join(bad, ", ") + " on a repeat config. Nothing was changed. Writable fields: " + strings.Join(restRecurrenceWritableFields, ", ") + ".",
+		Message: "Super Productivity cannot write " + strings.Join(bad, ", ") + " on a repeat config. Nothing was changed. Writable fields: " + strings.Join(restRecurrenceWritableFields, ", ") + ".",
 		Details: map[string]any{"fields": anyStrings(bad)},
 	}
 }
@@ -116,20 +118,39 @@ func scheduleBody(fields map[string]any, current map[string]any, creating bool) 
 	for k, v := range fields {
 		body[k] = v
 	}
+	if until, ok := body["repeatUntilDay"]; ok && until != nil {
+		if s, isStr := until.(string); !isStr || !validDate(s) {
+			return nil, invalid("repeatUntilDay must be a valid YYYY-MM-DD date, or null to remove it")
+		}
+	}
+	fromCompletion, hasFromCompletion := body["repeatFromCompletionDate"]
+	if creating {
+		// Defaults: leave them out, so v20.0 accepts the request too.
+		if hasFromCompletion && fromCompletion != true {
+			delete(body, "repeatFromCompletionDate")
+			hasFromCompletion = false
+		}
+		if until, ok := body["repeatUntilDay"]; ok && until == nil {
+			delete(body, "repeatUntilDay")
+		}
+	}
 	customKeys := []string{}
 	for _, k := range append([]string{"repeatCycle", "repeatEvery"}, weekdays...) {
 		if _, ok := body[k]; ok {
 			customKeys = append(customKeys, k)
 		}
 	}
+	if fromCompletion == true {
+		customKeys = append(customKeys, "repeatFromCompletionDate")
+	}
 	_, hasStart := body["startDate"]
 	qs, hasQS := body["quickSetting"].(string)
-	if !hasQS && (creating || len(customKeys) > 0 || hasStart) {
+	if !hasQS && (creating || len(customKeys) > 0 || hasStart || hasFromCompletion) {
 		switch {
 		case creating:
 			// The suite's long-standing default: daily every day, otherwise custom.
 			cycle, _ := body["repeatCycle"].(string)
-			if (cycle == "" || cycle == "DAILY") && everyIsOne(body) && !hasWeekday(body) {
+			if (cycle == "" || cycle == "DAILY") && everyIsOne(body) && !hasWeekday(body) && fromCompletion != true {
 				qs = "DAILY"
 			} else {
 				qs = "CUSTOM"
@@ -138,11 +159,12 @@ func scheduleBody(fields map[string]any, current map[string]any, creating bool) 
 			return nil, invalid("quickSetting is required when changing the schedule")
 		case len(customKeys) > 0:
 			if cur, _ := current["quickSetting"].(string); cur != "CUSTOM" {
-				return nil, invalid("repeatCycle, repeatEvery and weekdays need quickSetting \"CUSTOM\"; the current schedule uses " + cur)
+				return nil, invalid("repeatCycle, repeatEvery, weekdays and repeatFromCompletionDate need quickSetting \"CUSTOM\"; the current schedule uses " + cur)
 			}
 			qs = "CUSTOM"
 		default:
-			// Only startDate changes: re-apply the current preset to it.
+			// Only startDate changes, or repeating from completion is switched
+			// off: re-apply the current preset.
 			qs, _ = current["quickSetting"].(string)
 			if qs == "" {
 				return nil, invalid("quickSetting is required when changing the schedule")
@@ -154,7 +176,7 @@ func scheduleBody(fields map[string]any, current map[string]any, creating bool) 
 		// Accept fields that only restate the preset, such as the required
 		// repeatCycle "DAILY" with quickSetting "DAILY"; refuse anything else.
 		cycle, _ := body["repeatCycle"].(string)
-		if (cycle == "" || cycle == presetCycles[qs]) && everyIsOne(body) && !hasWeekday(body) {
+		if (cycle == "" || cycle == presetCycles[qs]) && everyIsOne(body) && !hasWeekday(body) && fromCompletion != true {
 			delete(body, "repeatCycle")
 			delete(body, "repeatEvery")
 		} else {
@@ -229,25 +251,32 @@ func unconfirmed(what string) error {
 	}
 }
 
-func setRecurrence(ctx context.Context, rest *localrest.Client, payload map[string]any) (map[string]any, error) {
-	taskID := stringArg(payload, "taskId", "task_id")
+// newRecurrence validates a set_task_recurrence call and returns its task and
+// schedule, without sending anything.
+func newRecurrence(payload map[string]any) (taskID string, body map[string]any, err error) {
+	taskID = stringArg(payload, "taskId", "task_id")
 	if taskID == "" {
-		return nil, invalid("taskId is required")
+		return "", nil, invalid("taskId is required")
 	}
 	raw, ok := objectArg(payload, "recurrence")
 	if !ok {
-		return nil, invalid("recurrence is required")
+		return "", nil, invalid("recurrence is required")
 	}
 	fields, err := canonicalRecurrence(raw)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	_, hasCycle := fields["repeatCycle"]
 	_, hasPreset := fields["quickSetting"]
 	if !hasCycle && !hasPreset {
-		return nil, invalid("recurrence needs quickSetting, repeatCycle or both")
+		return "", nil, invalid("recurrence needs quickSetting, repeatCycle or both")
 	}
-	body, err := scheduleBody(fields, nil, true)
+	body, err = scheduleBody(fields, nil, true)
+	return taskID, body, err
+}
+
+func setRecurrence(ctx context.Context, rest *localrest.Client, payload map[string]any) (map[string]any, error) {
+	taskID, body, err := newRecurrence(payload)
 	if err != nil {
 		return nil, err
 	}
@@ -263,28 +292,41 @@ func setRecurrence(ctx context.Context, rest *localrest.Client, payload map[stri
 	return map[string]any{"repeatCfgId": id, "created": true, "repeatCfg": cfg, "via": "localRest"}, nil
 }
 
-func updateRecurrence(ctx context.Context, rest *localrest.Client, payload map[string]any) (map[string]any, error) {
-	taskID := stringArg(payload, "taskId", "task_id")
+// recurrenceChanges validates an update_task_recurrence call and returns its
+// task and changed fields, without sending anything.
+func recurrenceChanges(payload map[string]any) (taskID string, fields map[string]any, err error) {
+	taskID = stringArg(payload, "taskId", "task_id")
 	if taskID == "" {
-		return nil, invalid("taskId is required")
+		return "", nil, invalid("taskId is required")
 	}
 	for _, k := range []string{"isAskToUpdateAllTaskInstances", "is_ask_to_update_all_task_instances"} {
 		if payload[k] == true {
-			return nil, domain.TypedError{Code: "UNSUPPORTED_FIELD", Message: "isAskToUpdateAllTaskInstances needs the legacy plugin route; Local REST updates the newest unfinished instance only. Nothing was changed."}
+			return "", nil, domain.TypedError{Code: "UNSUPPORTED_FIELD", Message: "isAskToUpdateAllTaskInstances needs the legacy plugin route; the supported routes update the newest unfinished instance only. Nothing was changed."}
 		}
 	}
 	raw, ok := objectArg(payload, "changes")
 	if !ok {
-		return nil, invalid("changes is required")
+		return "", nil, invalid("changes is required")
 	}
-	fields, err := canonicalRecurrence(raw)
+	fields, err = canonicalRecurrence(raw)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	if len(fields) == 0 {
-		return nil, domain.TypedError{Code: "NO_UPDATE_FIELDS", Message: "No recurrence changes provided"}
+		return "", nil, domain.TypedError{Code: "NO_UPDATE_FIELDS", Message: "No recurrence changes provided"}
 	}
-	if err := unsupportedFields(fields); err != nil {
+	return taskID, fields, unsupportedFields(fields)
+}
+
+// needsCurrentSchedule says whether scheduleBody needs the stored config.
+func needsCurrentSchedule(fields map[string]any) bool {
+	_, hasQS := fields["quickSetting"]
+	return !hasQS && touchesSchedule(fields)
+}
+
+func updateRecurrence(ctx context.Context, rest *localrest.Client, payload map[string]any) (map[string]any, error) {
+	taskID, fields, err := recurrenceChanges(payload)
+	if err != nil {
 		return nil, err
 	}
 	cfgID, err := resolveRepeatCfgID(ctx, rest, taskID)
@@ -296,7 +338,7 @@ func updateRecurrence(ctx context.Context, rest *localrest.Client, payload map[s
 		return nil, err
 	}
 	var current map[string]any
-	if _, hasQS := fields["quickSetting"]; !hasQS && touchesSchedule(fields) {
+	if needsCurrentSchedule(fields) {
 		data, err := rest.Do(ctx, localrest.Request{Method: http.MethodGet, Path: cfgPath})
 		if err != nil {
 			return nil, err
@@ -321,7 +363,7 @@ func updateRecurrence(ctx context.Context, rest *localrest.Client, payload map[s
 }
 
 func touchesSchedule(fields map[string]any) bool {
-	for _, k := range append([]string{"startDate", "repeatCycle", "repeatEvery"}, weekdays...) {
+	for _, k := range append([]string{"startDate", "repeatCycle", "repeatEvery", "repeatFromCompletionDate"}, weekdays...) {
 		if _, ok := fields[k]; ok {
 			return true
 		}
@@ -355,4 +397,45 @@ func deleteRecurrence(ctx context.Context, rest *localrest.Client, payload map[s
 	}
 	// The app keeps the config's tasks; they stop repeating.
 	return map[string]any{"repeatCfgId": cfgID, "deleted": true, "via": "localRest"}, nil
+}
+
+// pluginRecurrence creates or edits a repeat config without Local REST,
+// through PluginAPI.addTaskRepeatCfg and updateTaskRepeatCfg (v20.1). The
+// schedule is validated and built here, as for REST, and sent as "schedule";
+// the plugin refuses it, before writing, on an app without those methods.
+func (r *Router) pluginRecurrence(ctx context.Context, req domain.Request) (domain.Response, error) {
+	var taskID string
+	var body map[string]any
+	var err error
+	if req.Action == "task.setRecurrence" {
+		if taskID, body, err = newRecurrence(req.Payload); err != nil {
+			return domain.Response{}, err
+		}
+	} else {
+		var fields, current map[string]any
+		if taskID, fields, err = recurrenceChanges(req.Payload); err != nil {
+			return domain.Response{}, err
+		}
+		if needsCurrentSchedule(fields) {
+			plugin, err := r.pluginBridge()
+			if err != nil {
+				return domain.Response{}, err
+			}
+			resp, err := plugin.Call(ctx, domain.Request{Action: "task.getRecurrence", Payload: map[string]any{"taskId": taskID}})
+			if err != nil {
+				return domain.Response{}, err
+			}
+			if current, _ = resp.Result["repeatCfg"].(map[string]any); current == nil {
+				return domain.Response{}, malformedRead("repeat config")
+			}
+		}
+		if body, err = scheduleBody(fields, current, false); err != nil {
+			return domain.Response{}, err
+		}
+	}
+	plugin, err := r.pluginBridge()
+	if err != nil {
+		return domain.Response{}, err
+	}
+	return plugin.Call(ctx, domain.Request{Action: req.Action, Payload: map[string]any{"taskId": taskID, "schedule": body}})
 }

@@ -113,17 +113,20 @@ func (r *Router) status(ctx context.Context) map[string]any {
 	return out
 }
 
+const recurrenceFieldLimit = "Writes only quickSetting, startDate, repeatCycle, repeatEvery, weekdays, repeatFromCompletionDate, isPaused, skipOverdue and repeatUntilDay; other fields fail with UNSUPPORTED_FIELD. repeatFromCompletionDate and repeatUntilDay need app v20.1 or newer."
+
 // operationLimits are short notes on what an operation cannot do.
 var operationLimits = map[string][]string{
-	"task.create":           {"repeat needs Local REST: the task is created first, then the recurrence attached; a failed attach is reported as recurrenceError next to taskId."},
-	"task.update":           {"Deadline fields need Local REST and send the whole update there; a deadline today can move dueDay to today and clear dueWithTime and the reminder."},
+	"task.create":           {"With repeat the task is created first, then the recurrence attached; a failed attach is reported as recurrenceError next to taskId. Without Local REST, repeat needs app v20.1 or newer.", "isBacklog needs Local REST and app v20.3.2 or newer."},
+	"task.update":           {"isBacklog needs Local REST and app v20.3.2 or newer.", "Deadline fields need Local REST and send the whole update there; a deadline today can move dueDay to today and clear dueWithTime and the reminder."},
 	"focus.state":           {"Read-only: Local REST offers no focus timer controls."},
 	"counter.setDay":        {"Needs Local REST; stopwatch values are milliseconds."},
 	"task.archive":          {"Only top-level tasks; subtasks go with their parent.", "Without Local REST it only marks the task done, and only with allowDoneFallback:true."},
 	"task.restore":          {"Needs Local REST; there is no plugin fallback."},
-	"task.setRecurrence":    {"Local REST writes only quickSetting, startDate, repeatCycle, repeatEvery, weekdays, isPaused and skipOverdue; other fields fail with UNSUPPORTED_FIELD."},
-	"task.updateRecurrence": {"Local REST writes only quickSetting, startDate, repeatCycle, repeatEvery, weekdays, isPaused and skipOverdue; isAskToUpdateAllTaskInstances needs the legacy plugin route."},
+	"task.setRecurrence":    {recurrenceFieldLimit, "Without Local REST it needs app v20.1 or newer."},
+	"task.updateRecurrence": {recurrenceFieldLimit, "Without Local REST it needs app v20.1 or newer.", "isAskToUpdateAllTaskInstances needs the legacy plugin route."},
 	"task.deleteRecurrence": {"The config's tasks are kept; they stop repeating."},
+	"bridge.triggerSync":    {"Only requests a sync; the app does not report whether it succeeded. Sync is set up in the app's settings."},
 	"task.start":            {"With Local REST, taking tracking over from another device needs takeover:true."},
 	"task.current":          {"Needs Local REST: the plugin API cannot read the tracked task."},
 	"task.addTime":          {"Leaf tasks only, at most 24 h per day; without date the app's logical day is used."},

@@ -52,10 +52,12 @@ is not rewritten; stock v20 answers it with "connection refused" or
 | `get_task_recurrences` | `GET /task-repeat-cfgs` | Go server | Plugin reads `PluginAPI.getAppState()`. |
 | `get_task_recurrence` | `GET /tasks/:id`, then `GET /task-repeat-cfgs/:id` | Go server | Plugin reads `PluginAPI.getAppState()`. |
 | `update_task` with a deadline field | `PATCH /tasks/:id` with the whole update | Go server | `UNSUPPORTED_ACTION`: a plain plugin update would skip the app's deadline planning. |
-| `create_task` with `repeat` | `GET /status`, plugin create, then `POST /task-repeat-cfgs` | Go server | `UNSUPPORTED_ACTION` before anything is created, unless `SP_MCP_RECURRENCE_ROUTE=plugin`. |
-| `set_task_recurrence` | `POST /task-repeat-cfgs` | Go server | `UNSUPPORTED_ACTION`, unless `SP_MCP_RECURRENCE_ROUTE=plugin`. |
-| `update_task_recurrence` | `GET /tasks/:id`, then `PATCH /task-repeat-cfgs/:id` | Go server | Same. |
-| `delete_task_recurrence` | `GET /tasks/:id`, then `DELETE /task-repeat-cfgs/:id` | Go server | Same. |
+| `update_task` with `isBacklog` | Version check, then `PATCH /tasks/:id` with the whole update | Go server | `UNSUPPORTED_ACTION`: the plugin API cannot move tasks to the backlog. |
+| `create_task` with `isBacklog: true` | `GET /status`, plugin create, then as above | Go server | `UNSUPPORTED_ACTION` before anything is created. |
+| `create_task` with `repeat` | `GET /status`, plugin create, then `POST /task-repeat-cfgs` | Go server | Plugin calls `PluginAPI.addTaskRepeatCfg` (v20.1 or newer). |
+| `set_task_recurrence` | `POST /task-repeat-cfgs` | Go server | Plugin calls `PluginAPI.addTaskRepeatCfg` (v20.1 or newer). |
+| `update_task_recurrence` | `GET /tasks/:id`, then `PATCH /task-repeat-cfgs/:id` | Go server | Plugin calls `PluginAPI.updateTaskRepeatCfg` (v20.1 or newer). |
+| `delete_task_recurrence` | `GET /tasks/:id`, then `DELETE /task-repeat-cfgs/:id` | Go server | `UNSUPPORTED_ACTION`, unless `SP_MCP_RECURRENCE_ROUTE=plugin`. |
 | `start_task` | `GET /tasks/:id`, `GET /status`, `POST /task-control/current` | Go server | Plugin calls `PluginAPI.startTracking`. |
 | `stop_task` | `GET /status`, `POST /task-control/stop` | Go server | Plugin calls `PluginAPI.stopTracking`. |
 | `get_focus_state` | `GET /focus` | Go server | `UNSUPPORTED_ACTION`: the plugin API has no focus read. Read-only; there are no focus controls. |
@@ -82,6 +84,15 @@ reminder unless a new one is given, and a deadline that is today can move
 (`clear_schedule_for_day`, `plan_tasks_for_today`, the bulk tools) never touch
 deadlines.
 
+`isBacklog` needs Super Productivity v20.3.2. Older versions ignore
+`isBacklog` and `priority` in a `PATCH` and still answer 200. Before an update
+that carries either one through Local REST, the server therefore sends
+`isBacklog` with an invalid type: v20.3.2 refuses it and older versions ignore
+it, so neither changes the task. An older version gets `UNSUPPORTED_FIELD` and
+nothing is written. When `create_task` made the task but the move failed, the
+result carries `taskId` and `backlogError`. An update with `priority` but no
+deadline or `isBacklog` goes through the plugin and works on every v20 version.
+
 Time logging needs a date. Without one, the MCP server asks the plugin for
 the app's logical day, which follows its start-of-next-day setting; if the
 plugin cannot report it, the call fails with `DAY_CONTEXT_UNAVAILABLE`
@@ -90,19 +101,33 @@ is the sum of its subtasks'. `add_time_to_task` adds and is not safe to
 retry after `OUTCOME_UNKNOWN`; `set_task_time_for_day` sets a day's total and
 is.
 
-Recurrence writes accept only the fields stock v20 can write: `quickSetting`,
+Recurrence writes accept only the fields the app can write: `quickSetting`,
 `startDate`, `repeatCycle`, `repeatEvery`, the weekdays (those three with
-`quickSetting: "CUSTOM"`), `isPaused` and `skipOverdue`. Any other field fails
-with `UNSUPPORTED_FIELD` before a request is sent. Deleting a recurrence keeps
-its tasks.
+`quickSetting: "CUSTOM"`), `isPaused`, `skipOverdue` and, from v20.1,
+`repeatFromCompletionDate` (a `CUSTOM` schedule) and `repeatUntilDay` (the last
+day, or `null` for no end). Any other field, such as the app's "pause until"
+date, fails with `UNSUPPORTED_FIELD` before a request is sent. Deleting a
+recurrence keeps its tasks.
 
 Recurrence reads include paused configs. Their `writableFields` result names
-the fields a schedule edit can change on each adapter; on stock v20 the plugin
-cannot write repeat configs at all.
+the fields a schedule edit can change on each adapter. The plugin list is empty
+before v20.1, which has no plugin methods for repeats.
 
 Only a top-level task can be archived; its subtasks go with it. Archiving a
 subtask returns `INVALID_REQUEST`. Restoring a task that is not in the archive
 returns `TASK_NOT_FOUND`; restore brings its archived subtasks back too.
+
+## Sync
+
+`trigger_sync` goes through the plugin (`PluginAPI.triggerSync`), not Local
+REST. It asks the app to sync with the provider chosen in its settings. The app
+reports neither success nor failure, so check its sync icon. No tool can set up
+a provider or its passwords.
+
+The server at `https://sync.super-productivity.com/mcp` is a separate service
+for SuperSync accounts. It can only add tasks, and it works while the desktop
+app is closed. This suite does not use it; register it in your MCP client next
+to `sp-mcp` if you want both.
 
 ## Client config example
 

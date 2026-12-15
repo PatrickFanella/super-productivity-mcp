@@ -217,7 +217,8 @@ function buildRepeatCfgs() {
   };
   return {
     meta: { upstream: UPSTREAM },
-    // Fields POST/PATCH /task-repeat-cfgs accept (besides taskId on create).
+    // Fields POST/PATCH /task-repeat-cfgs accept (besides taskId on create),
+    // as of v20.3.2. repeatFromCompletionDate and repeatUntilDay came in v20.1.0.
     restWritableFields: [
       "quickSetting",
       "startDate",
@@ -230,8 +231,10 @@ function buildRepeatCfgs() {
       "friday",
       "saturday",
       "sunday",
+      "repeatFromCompletionDate",
       "isPaused",
       "skipOverdue",
+      "repeatUntilDay",
     ],
     repeatCfgs: [
       { ...base, id: "fx-repeat-daily", title: "Fixture daily repeat", quickSetting: "DAILY", repeatCycle: "DAILY", startDate: "2026-11-01", skipOverdue: true },

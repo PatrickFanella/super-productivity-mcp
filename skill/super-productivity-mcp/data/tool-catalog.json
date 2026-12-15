@@ -18,7 +18,7 @@
     {
       "mcpName": "create_task",
       "action": "task.create",
-      "description": "Create a new task in Super Productivity. Supports short syntax in title: #tag, +project, @due, estimates like 30m or 1h/2h; pass literal:true to keep the title exactly as written. Pass dueDate (and optionally dueTime, local HH:MM; a skipped or repeated DST time is refused) to schedule the task, and repeat to make it recurring: the MCP server validates repeat and checks Local REST first, creates the task once, then attaches the recurrence through Local REST (the task's time becomes the recurrence time). If attaching fails the result keeps taskId and adds recurrenceError; creation is never retried. repeat needs Local REST on stock v20. A time is set right after the task is added; if that fails the result keeps taskId and adds scheduleError. The parsed title is stored as is, never parsed again. Retrying after a timeout can create a duplicate.",
+      "description": "Create a new task in Super Productivity. Supports short syntax in title: #tag, +project, @due, estimates like 30m or 1h/2h; pass literal:true to keep the title exactly as written. Pass dueDate (and optionally dueTime, local HH:MM; a skipped or repeated DST time is refused) to schedule the task, and repeat to make it recurring: the MCP server validates repeat and checks the route first, creates the task once, then attaches the recurrence (the task's time becomes the recurrence time). If attaching fails the result keeps taskId and adds recurrenceError; creation is never retried. Without Local REST the plugin does both, on app v20.1 or newer. isBacklog:true moves the new task to its project's backlog through Local REST (app v20.3.2 or newer); if that fails the result keeps taskId and adds backlogError. A time is set right after the task is added; if that fails the result keeps taskId and adds scheduleError, and likewise priorityError. The parsed title is stored as is, never parsed again. Retrying after a timeout can create a duplicate.",
       "title": "Create task",
       "scope": "create",
       "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false },
@@ -38,6 +38,8 @@
           "literal": { "type": "boolean", "description": "Keep the title exactly as written: #tags, +projects, @dates and estimates are not parsed." },
           "dueDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "description": "Day to schedule the task for, as YYYY-MM-DD in the user's local calendar. Overrides an @date in the title." },
           "dueTime": { "type": "string", "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$", "description": "Start time on dueDate, as 24-hour HH:MM local time. Requires dueDate." },
+          "priority": { "type": ["string", "null"], "enum": ["low", "medium", "high", null], "description": "Task priority. Not read from the title." },
+          "isBacklog": { "type": "boolean", "description": "true puts the task in its project's backlog; needs a project with the backlog enabled. Not for subtasks." },
           "repeat": {
             "type": "object",
             "description": "Make the task recurring, starting on dueDate (or today). dueTime, if given, is the time of every occurrence. A monthly or yearly task repeats on the start day's date. Use set_task_recurrence for advanced options.",
@@ -119,6 +121,7 @@
           "project_id": { "type": "string" },
           "tagIds": { "type": "array", "items": { "type": "string" } },
           "tag_ids": { "type": "array", "items": { "type": "string" } },
+          "priority": { "type": ["string", "null"], "enum": ["low", "medium", "high", null], "description": "Parent task priority." },
           "subtasks": {
             "type": "array",
             "items": {
@@ -127,7 +130,8 @@
                 "title": { "type": "string" },
                 "notes": { "type": "string" },
                 "timeEstimate": { "type": "integer", "minimum": 0 },
-                "time_estimate": { "type": "integer", "minimum": 0 }
+                "time_estimate": { "type": "integer", "minimum": 0 },
+                "priority": { "type": ["string", "null"], "enum": ["low", "medium", "high", null], "description": "Subtask priority." }
               },
               "required": ["title"]
             }
@@ -207,7 +211,7 @@
     {
       "mcpName": "update_task",
       "action": "task.update",
-      "description": "Update an existing task. Schedule fields are written as stock v20 stores them: dueWithTime for timed work (dueDay cleared, an existing reminder moved with the time), dueDay for day-only work, null to clear (clearing a time dismisses its reminder). plannedAt is a compatibility alias of dueWithTime; passing both with different values, a dueDay that is not the day of dueWithTime, or a dueDay alone for a task that has a time is refused before writing. Titles are stored literally. Deadlines (deadlineDay, deadlineWithTime, deadlineRemindAt) are true due dates, kept separate from planned work: any of them sends the whole update through Local REST PATCH /tasks/:id (needed), the app's deadline path. Changing a deadline clears its reminder unless a new one is given; a deadline that is today can move dueDay to today and clear dueWithTime and the reminder, as saving the deadline dialog does. The result then reports the stored schedule and deadline.",
+      "description": "Update an existing task. Schedule fields are written as stock v20 stores them: dueWithTime for timed work (dueDay cleared, an existing reminder moved with the time), dueDay for day-only work, null to clear (clearing a time dismisses its reminder). plannedAt is a compatibility alias of dueWithTime; passing both with different values, a dueDay that is not the day of dueWithTime, or a dueDay alone for a task that has a time is refused before writing. Titles are stored literally. priority is low, medium, high or null to clear. isBacklog moves a top-level task into or out of its project's backlog; it needs Local REST and app v20.3.2 or newer, and a move to another project must be a separate update first. Deadlines (deadlineDay, deadlineWithTime, deadlineRemindAt) are true due dates, kept separate from planned work: any of them sends the whole update through Local REST PATCH /tasks/:id (needed), the app's deadline path. Changing a deadline clears its reminder unless a new one is given; a deadline that is today can move dueDay to today and clear dueWithTime and the reminder, as saving the deadline dialog does. The result then reports the stored schedule and deadline.",
       "title": "Update task",
       "scope": "write",
       "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false },
@@ -224,7 +228,9 @@
           "dueWithTime": { "type": ["integer", "null"] },
           "deadlineDay": { "type": ["string", "null"], "description": "A true deadline day, YYYY-MM-DD, separate from planned work. Mutually exclusive with deadlineWithTime." },
           "deadlineWithTime": { "type": ["integer", "null"], "description": "A true deadline with a time, in milliseconds." },
-          "deadlineRemindAt": { "type": ["integer", "null"], "description": "Deadline reminder time, in milliseconds; null clears only the reminder." }
+          "deadlineRemindAt": { "type": ["integer", "null"], "description": "Deadline reminder time, in milliseconds; null clears only the reminder." },
+          "priority": { "type": ["string", "null"], "enum": ["low", "medium", "high", null], "description": "Task priority; null clears it." },
+          "isBacklog": { "type": "boolean", "description": "true: the project's backlog; false: its regular list." }
         },
         "required": ["taskId"]
       },
@@ -237,7 +243,8 @@
           "deadlineWithTime": { "type": ["number", "null"] },
           "deadlineRemindAt": { "type": ["number", "null"] },
           "dueDay": { "type": ["string", "null"] },
-          "dueWithTime": { "type": ["number", "null"] }
+          "dueWithTime": { "type": ["number", "null"] },
+          "isBacklog": { "type": "boolean" }
         },
         "required": ["updated"]
       }
@@ -245,7 +252,7 @@
     {
       "mcpName": "set_task_recurrence",
       "action": "task.setRecurrence",
-      "description": "Make an existing top-level task recurring through Super Productivity's Local REST API (POST /task-repeat-cfgs), which the MCP server calls directly. Give quickSetting, repeatCycle or both. Writable: quickSetting, startDate, repeatCycle, repeatEvery and weekdays (the last three with quickSetting CUSTOM; repeatCycle alone picks DAILY or CUSTOM), isPaused and skipOverdue. Any other field, such as startTime, notes, subTaskTemplates or the completion-based flags, fails with UNSUPPORTED_FIELD before anything is written. The app copies title, notes, tags, estimate and time from the task. SP_MCP_RECURRENCE_ROUTE=plugin selects the legacy plugin path, for patched app builds only.",
+      "description": "Make an existing top-level task recurring through Local REST (POST /task-repeat-cfgs), or through the plugin on app v20.1 or newer when Local REST is not configured. Give quickSetting, repeatCycle or both. Writable: quickSetting, startDate, repeatCycle, repeatEvery and weekdays (the last three with quickSetting CUSTOM; repeatCycle alone picks DAILY or CUSTOM), repeatFromCompletionDate (CUSTOM only), isPaused, skipOverdue and repeatUntilDay. Any other field, such as startTime, notes, subTaskTemplates or waitForCompletion, fails with UNSUPPORTED_FIELD before anything is written. The app copies title, notes, tags, estimate and time from the task. SP_MCP_RECURRENCE_ROUTE=plugin selects the legacy plugin path, for patched app builds only.",
       "title": "Make task recurring",
       "scope": "write",
       "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false },
@@ -278,9 +285,11 @@
               "is_paused": { "type": "boolean" },
               "waitForCompletion": { "type": "boolean" },
               "wait_for_completion": { "type": "boolean" },
+              "repeatUntilDay": { "type": ["string", "null"], "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "description": "Last day a copy may be created on; null removes it. App v20.1 or newer." },
+              "repeat_until_day": { "type": ["string", "null"], "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
               "skipOverdue": { "type": "boolean" },
               "skip_overdue": { "type": "boolean" },
-              "repeatFromCompletionDate": { "type": "boolean" },
+              "repeatFromCompletionDate": { "type": "boolean", "description": "With quickSetting CUSTOM: count the interval from the day a copy is completed. Weekly intervals are stored as days. App v20.1 or newer." },
               "repeat_from_completion_date": { "type": "boolean" },
               "defaultEstimate": { "type": "integer", "minimum": 0 },
               "default_estimate": { "type": "integer", "minimum": 0 },
@@ -311,7 +320,7 @@
     {
       "mcpName": "update_task_recurrence",
       "action": "task.updateRecurrence",
-      "description": "Update the repeat config of a recurring task (found from a fresh task read) through Local REST (PATCH /task-repeat-cfgs/:id). Same writable fields as set_task_recurrence; others fail with UNSUPPORTED_FIELD before anything is written. The schedule changes as a whole: a startDate-only change re-applies the current preset, and repeatCycle, repeatEvery or weekdays need quickSetting CUSTOM. The app moves the newest unfinished instance to the next matching day. isAskToUpdateAllTaskInstances works only on the legacy plugin path.",
+      "description": "Update the repeat config of a recurring task (found from a fresh task read) through Local REST (PATCH /task-repeat-cfgs/:id), or through the plugin on app v20.1 or newer when Local REST is not configured. Same writable fields as set_task_recurrence; others fail with UNSUPPORTED_FIELD before anything is written. The schedule changes as a whole: a startDate-only change re-applies the current preset, and repeatCycle, repeatEvery or weekdays need quickSetting CUSTOM. The app moves the newest unfinished instance to the next matching day. isAskToUpdateAllTaskInstances works only on the legacy plugin path.",
       "title": "Update task recurrence",
       "scope": "write",
       "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false },
@@ -344,9 +353,11 @@
               "is_paused": { "type": "boolean" },
               "waitForCompletion": { "type": "boolean" },
               "wait_for_completion": { "type": "boolean" },
+              "repeatUntilDay": { "type": ["string", "null"], "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "description": "Last day a copy may be created on; null removes it. App v20.1 or newer." },
+              "repeat_until_day": { "type": ["string", "null"], "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
               "skipOverdue": { "type": "boolean" },
               "skip_overdue": { "type": "boolean" },
-              "repeatFromCompletionDate": { "type": "boolean" },
+              "repeatFromCompletionDate": { "type": "boolean", "description": "With quickSetting CUSTOM: count the interval from the day a copy is completed. Weekly intervals are stored as days. App v20.1 or newer." },
               "repeat_from_completion_date": { "type": "boolean" },
               "defaultEstimate": { "type": ["integer", "null"], "minimum": 0 },
               "default_estimate": { "type": ["integer", "null"], "minimum": 0 },
@@ -756,7 +767,8 @@
                 "tagIds": { "type": "array", "items": { "type": "string" } },
                 "tag_ids": { "type": "array", "items": { "type": "string" } },
                 "projectId": { "type": "string" },
-                "project_id": { "type": "string" }
+                "project_id": { "type": "string" },
+                "priority": { "type": ["string", "null"], "enum": ["low", "medium", "high", null], "description": "Task priority; null clears it." }
               }
             }
           },
@@ -1668,6 +1680,24 @@
           "protocolVersion": { "type": "string" }
         },
         "required": ["supportedActions", "operations", "adapters"]
+      }
+    },
+    {
+      "mcpName": "trigger_sync",
+      "action": "bridge.triggerSync",
+      "description": "Ask Super Productivity to sync now with the provider set up in its settings. requested:true only means the app received the request: the app does not report whether the sync succeeded, was skipped or had no provider. finished:false means it was still running after 20 seconds. Sync cannot be configured through this tool.",
+      "title": "Sync now",
+      "scope": "write",
+      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true },
+      "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "requested": { "type": "boolean" },
+          "finished": { "type": "boolean" },
+          "note": { "type": "string" }
+        },
+        "required": ["requested", "finished"]
       }
     },
     {

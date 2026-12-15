@@ -142,9 +142,13 @@ func startTask(ctx context.Context, rest *localrest.Client, payload map[string]a
 		return nil, err
 	}
 	if st.TrackingOnOtherDevice != nil && !takeover {
+		state := "Another device is tracking time."
+		if st.TrackingOnOtherDevice["isPausedForIdle"] == true {
+			state = "Another device paused its tracking because it went idle, and may still add that time to its task."
+		}
 		return nil, domain.TypedError{
 			Code:    "TRACKING_ON_OTHER_DEVICE",
-			Message: "Another device is tracking time. Starting here would take tracking over from it; pass takeover:true to do that. Nothing was changed.",
+			Message: state + " Starting here would take tracking over from it; pass takeover:true to do that. Nothing was changed.",
 			Details: map[string]any{"trackingOnOtherDevice": st.TrackingOnOtherDevice},
 		}
 	}

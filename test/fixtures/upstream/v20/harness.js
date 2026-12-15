@@ -215,6 +215,7 @@ async function startPackaged(api) {
       setImmediate(fn);
       return 1;
     },
+    clearTimeout: () => {},
     setInterval: () => 1,
     clearInterval: () => {},
     Date,
